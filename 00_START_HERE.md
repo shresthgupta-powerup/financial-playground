@@ -1,106 +1,90 @@
-# Financial-Plan Engine — Handoff Package
+# Financial Planning Playground — start here
 
-**Purpose:** everything needed to build an independent financial-planning
-"playground" (more dynamic inputs, planning variations) on top of the engine
-that powers the Infinite internal tool's Financial Plan page.
+**What this is:** the firm's only financial-plan build. It began on
+2026-07-17 as a frozen copy of the CRM team's engine (their handoff package);
+since 2026-08-11 it has been the live, evolving model — the CRM no longer runs
+one. Nothing here is a "byte-identical copy" any more; the engine version
+stamp is the source of truth for what ran.
 
-**Snapshot:** 2026-07-17, taken from the INF_APP_BETA repo at commit `fffcf39`
-(the code deployed to production). Engine version stamp:
-`ENGINE_SOURCE_SHA = "1515f1e+pool2x2+lifetimefix+monthgrid"`. This package is
-a frozen copy — it does not track later app changes.
+**Engine version:** `ENGINE_SOURCE_SHA` in `code/app/planning/engine.py`,
+shown in the app header with its last-updated date. Currently
+`v2grid+goaltaxequity+fixedstart`.
 
-## The two-part architecture
+## The model in five sentences
 
-The tool splits cleanly into:
+A goal is a series of dated payments. One lookup table — the **goal grid** —
+says, for each payment, how much should already be sitting in debt and in
+hybrid given how many years away it is and how negotiable the goal is
+(non-negotiable goals are pre-funded from five years out, semi-negotiable
+four, negotiable three; anything further stays in the core corpus). Each
+grid change is a dated lump movement out of the core corpus, and each lump is
+sized along the route it will actually travel, taxed at every hop, so the
+payment is met after tax. Goals are funded in priority order; income nets
+against due payments first; a plan fails only when every pot is empty.
+`find_retirement_date` binary-searches the earliest month for which that
+simulation succeeds.
 
-1. **Input assembly** — turns human-facing inputs into the engine's plain-dict
-   config: form model → Pydantic schema (types + month-snapping + risk-profile
-   mapping) → validation. Read **`docs/INPUT_contract.md`**.
-2. **The engine** — a pure, deterministic simulator (`find_retirement_date`
-   solver + `run_simulation`): glide-path goal funding, Debt/Hybrid payout
-   pools, FIFO tax-lot accounting, month-by-month wealth view. Read
-   **`docs/ENGINE_contract.md`**.
+Read `v3_docs/SIMULATION_MODEL.md` for the whole thing.
 
-## Quickstart (5 minutes)
+## Quickstart
 
 ```bash
 python -m venv .venv
-.venv/Scripts/activate            # (Windows; source .venv/bin/activate elsewhere)
+.venv/Scripts/activate            # Windows; source .venv/bin/activate elsewhere
 pip install -r requirements.txt
-python run_example.py             # engine solves a sample plan, no DB/app needed
-pytest code/tests -q              # 117 passed, 6 skipped expected (~90s)
+streamlit run streamlit_app.py
+pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py \
+       code/tests/test_planning_oracle.py code/tests/test_crm_contract.py \
+       code/tests/test_parking.py -q        # 174 passed expected
 ```
-
-The 6 skips are by-design guards inside the invariants suite ("infeasible under
-moderate profile"); pandas PerformanceWarnings are known/inherited, not defects.
 
 ## What's in the box
 
-| path | what | status |
-|---|---|---|
-| `code/app/planning/` | the full planning package from the app — 10 files | **byte-identical copies** |
-| `code/app/database_pg.py` | import stub so app-coupled files import without a DB | handoff-only, NOT a copy |
-| `code/tests/` | engine golden-master + oracle + invariants suites + corpus fixture | copies (+ a new minimal `conftest.py`) |
-| `code/frontend/planForm.js` | the app's pure form model (defaults, templates, validation, buildConfig) | byte-identical copy |
-| `run_example.py` | standalone engine demo | handoff-only |
-| `docs/INPUT_contract.md` | Part 1 — the config-dict contract + coercion/validation gates | authored for this handoff |
-| `docs/ENGINE_contract.md` | Part 2 — entrypoints, pools, tax lots, deliberate choices | authored for this handoff |
-| `docs/FORM_UX_notes.md` | input-UX lessons worth stealing for a playground | authored for this handoff |
-| `docs/financial_plan_demo.md` | worked scenario with real expected outputs (Sharma family) | copy from the app repo |
-| `docs/financial_plan_audit.md` | the pre-launch accuracy audit (verdict: SHIP, 0 calc defects) | copy from the app repo |
-| `v3_docs/SIMULATION_MODEL.md` | **canonical: how the model works, end-to-end** | verbatim from the v3 repo |
-| `v3_docs/DECISIONS.md` | **canonical: why each non-obvious modelling choice** | verbatim from the v3 repo |
+| path | what |
+|---|---|
+| `streamlit_app.py` | the planner: form, run, results, downloads, version history by phone |
+| `pages/Goal_parking.py` | upload the CRM purposes export → per-goal parking schedule |
+| `code/app/planning/engine.py` | solver + simulator + settlement |
+| `code/app/planning/grid_engine.py` | grid slice plans, path-consistent sizing, chain tables |
+| `code/app/planning/goal_grid.py` | doc-literal reference calculator (golden tests vs the model owner's tables) |
+| `code/app/planning/parking.py` | parking schedule from a CRM goal row |
+| `code/app/planning/validation.py`, `schemas.py` | input rules, risk-profile → core return |
+| `code/app/planning/advisor_export.py` | advisor workbook |
+| `code/tests/` | executable spec (five files, 174 tests) |
+| `crm_samples/` | CRM goals-contract samples + field notes |
+| `v3_docs/SIMULATION_MODEL.md` | **canonical: how the model works** |
+| `v3_docs/DECISIONS.md` | **canonical: why**, newest first, with measured impact |
+| `docs/` | July 2026 handoff contracts, demo and audit — **v1, historical** |
 
-## Portable vs app-coupled
+App-coupled files kept as reference and not used by the playground:
+`service.py`, `glide_paths_repo.py`, `plans_repo.py`, `routes.py`,
+`glide_paths.py` (the retired v1 glide-path data; still exported for
+compatibility).
 
-**Runs anywhere (the playground core):**
-- `engine.py` — the simulator (pandas/numpy/dateutil only)
-- `validation.py` — input rules
-- `glide_paths.py` — versioned glide-path data (`get_glide_paths()` literals)
-- `schemas.py` — the Pydantic input models + risk-profile→return mapping
-- `advisor_export.py` — advisor Excel workbook (imports only the engine plus pandas/dateutil; openpyxl is used at write time — nothing app-coupled)
-- `planForm.js` — dependency-free JS form model
+## Ground rules for changing the model
 
-**App-coupled (included as REFERENCE — imports work via the stub, DB calls raise):**
-- `service.py` — response shaping for the app's API; its `_build_snapshot` /
-  `_build_wealth_monthly` helpers are pure and show how to turn engine output
-  into UI rows, but `simulate_plan` reads glide paths from the app's PostgreSQL
-- `glide_paths_repo.py`, `plans_repo.py` — DB loaders / versioned plan persistence
-- `routes.py` — the FastAPI endpoints (also needs fastapi, not in requirements)
+1. **Bump the stamp.** Any change to numeric behaviour appends a tag to
+   `ENGINE_SOURCE_SHA` and updates `ENGINE_UPDATED`.
+2. **Write the decision.** A `v3_docs/DECISIONS.md` entry: what changed,
+   why, trade-offs, when to revisit.
+3. **Re-baseline with attribution.** The golden masters in
+   `test_planning_engine.py` are re-pinned with a docstring attributing
+   every delta; unexplained drift is a bug, not a re-baseline.
+4. **Measure the impact.** Replay the logged corpus before and after (the
+   version-history sheet holds every run) and record the verdict changes in
+   the decision entry. Every model change to date has one.
+5. **Keep the suite green.**
 
-## Reading order for the new tool's author
+## Reading order
 
-1. This file, then `run_example.py` (run it, read it — ~100 lines).
-2. `v3_docs/SIMULATION_MODEL.md` — the model itself. Non-negotiable read.
-   One known staleness: it describes the Hybrid pool window as months 25–60;
-   the shipped engine deliberately narrowed it to 25–48 (`+pool2x2` — see
-   ENGINE_contract.md), and the oracle tests encode the engine's 25–48.
-3. `docs/INPUT_contract.md` + `docs/ENGINE_contract.md` — the precise surfaces.
-4. `v3_docs/DECISIONS.md` — before changing ANY behaviour: several things that
-   look wrong are deliberate (income net-off, PV-in/FV-out asymmetry,
-   tranche-and-chain glide paths…). The engine contract lists the traps.
-5. `docs/financial_plan_demo.md` — end-to-end worked example with numbers.
-6. `code/tests/` — the executable spec. `test_planning_oracle.py` was written
-   from SIMULATION_MODEL.md alone (never from engine code): if you re-implement
-   or modify the engine, these 15 tests + the invariants suite are your safety
-   net. Keep them green, or know exactly why they moved.
-
-## Ground rules for the fork
-
-- The copies here are **byte-identical** to production at the snapshot date —
-  verified by hash at packaging time, and the test run above re-proves behaviour.
-  If you edit them, you own the divergence: bump your own version stamp
-  (see `ENGINE_SOURCE_SHA` in `docs/ENGINE_contract.md`) so results stay
-  attributable to an engine version.
-- The 48-month span cap on non-replenishing recurring goals is a performance
-  guard, not a model constraint — a playground may relax it, but read the
-  perf note in ENGINE_contract.md first.
-- The 5-risk-profile restriction is an app-API choice; the engine accepts a
-  full per-bucket `instrument_params` dict — the natural "more dynamic inputs"
-  extension point.
+1. This file.
+2. `v3_docs/SIMULATION_MODEL.md` — the model. Non-negotiable read.
+3. `v3_docs/DECISIONS.md` — before changing anything. Several things that
+   look wrong are deliberate and measured.
+4. `code/tests/test_goal_grid.py` — the model owner's worked tables as tests.
+5. `crm_samples/README_contract_notes.md` — what the CRM receives and why.
 
 ## Contact
 
-Questions about model intent: Punit Patel (owner of the app + the v3 source
-repo). The app-side context lives in the INF_APP_BETA repo
-(`.context/modules/financial-planning.md`) if you are ever given access.
+Model owner (design, the goal-grid documents): Punit Patel. Build owner:
+Shresth Gupta.

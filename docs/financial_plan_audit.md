@@ -1,3 +1,5 @@
+> **HISTORICAL (v1).** This file describes the July 2026 CRM handoff engine — glide-path chains, shared payout pools, typed goal nature. That engine was retired on 2026-08-24. It is kept for provenance only; the current model is `v3_docs/SIMULATION_MODEL.md` and every change since is in `v3_docs/DECISIONS.md`.
+
 # Financial-Planning Launch Accuracy Audit (Plan 207)
 
 Pre-launch accuracy audit of the financial-planning tool (LP-015, live in prod).

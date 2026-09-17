@@ -1,16 +1,37 @@
 # Financial Planning Playground
 
-Streamlit host for the Financial Plan engine handed off by the CRM team
-(Infinite internal tool, snapshot 2026-07-17). The goal: a more dynamic
-"playground" on top of the same engine — v1 hosts the tool as-is, iterations
-come later.
+The firm's **only** financial-plan build (the CRM stopped running its own in
+August 2026). A Streamlit app on top of a deterministic planning engine:
+enter a client's corpus, investment streams and goals; the engine solves the
+earliest feasible retirement month (or tests a chosen one and sizes the extra
+SIP), and shows the month-by-month plan.
 
-**Ground rule (v1):** everything under `code/` is a **byte-identical copy** of
-the handoff package — do not edit it casually (see `00_START_HERE.md`,
-"Ground rules for the fork"). [streamlit_app.py](streamlit_app.py) is only a UI
-wrapper: its form model is a port of `code/frontend/planForm.js` (the CRM
-form), and its output shaping mirrors the pure helpers in
-`code/app/planning/service.py`.
+Live: https://financial-playground.streamlit.app
+
+**Engine version:** the stamp shown in the app header — currently
+`v2grid+goaltaxequity+fixedstart` — is `ENGINE_SOURCE_SHA` in
+`code/app/planning/engine.py`. Two saved runs with the same stamp reproduce.
+Every deliberate model change bumps it and gets an entry in
+[v3_docs/DECISIONS.md](v3_docs/DECISIONS.md) with its reasoning and measured
+impact on the logged corpus.
+
+## What is in the repo
+
+| path | what |
+|---|---|
+| `streamlit_app.py` | the planner UI: form, run, results, downloads, client version history |
+| `pages/Goal_parking.py` | second page: upload the CRM's purposes export, see what each goal needs parked in debt/hybrid and when |
+| `code/app/planning/engine.py` | the simulator: `find_retirement_date` (solver) and `run_simulation` |
+| `code/app/planning/grid_engine.py` | the v2 goal grid — slice plans, path-consistent sizing, chain-shaped tables |
+| `code/app/planning/goal_grid.py` | the doc-literal reference calculator, validated against the model owner's worked tables |
+| `code/app/planning/parking.py` | per-goal parking schedule from a CRM goal row alone |
+| `code/app/planning/validation.py` | input rules |
+| `code/app/planning/advisor_export.py` | the advisor Excel workbook |
+| `code/tests/` | the executable spec — see below |
+| `crm_samples/` | the CRM goals-contract sample files and field notes |
+| `v3_docs/SIMULATION_MODEL.md` | **how the model works, end to end** — read this first |
+| `v3_docs/DECISIONS.md` | **why each non-obvious choice was made**, newest first |
+| `docs/` | the July 2026 handoff contracts and audit — **historical (v1)**, kept for provenance |
 
 ## Run locally
 
@@ -21,22 +42,33 @@ pip install -r requirements.txt
 streamlit run streamlit_app.py
 ```
 
-Sanity checks (both need nothing but the pip install above):
+Tests (nothing but the pip install above):
 
 ```
-python run_example.py           # engine solves a sample plan
-pytest code/tests -q            # 117 passed, 6 skipped expected (~90s)
+pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py code/tests/test_planning_oracle.py code/tests/test_crm_contract.py code/tests/test_parking.py -q
 ```
+
+174 passed expected (~90s). `test_planning_invariants.py` needs `psycopg2`
+(an app-side dependency) and fails collection without it — pre-existing,
+unrelated to the model.
 
 ## Deploy (Streamlit Community Cloud)
 
-1. Go to https://share.streamlit.io → **Create app** → pick this repo,
-   branch `main`, main file `streamlit_app.py`.
-2. Python version 3.12 (pinned in `.python-version`), dependencies from
-   `requirements.txt` — no secrets, no database.
+Push to `main` redeploys. Main file `streamlit_app.py`, Python 3.12,
+dependencies from `requirements.txt`. The engine needs no secrets. Client
+version history (save/load runs by phone) needs a Google service account in
+the app's secrets; without it the feature reports "not configured" and
+everything else works.
+
+Two deploy gotchas: a push hot-reloads `streamlit_app.py` but not cached
+engine modules or a new `pages/` file — hit **Reboot app** in the Cloud
+console and confirm the header stamp. And Cloud sometimes resolves an older
+pandas that breaks `merge_asof`; the pin in `requirements.txt` exists for
+that.
 
 ## Reading order
 
-Start with [00_START_HERE.md](00_START_HERE.md) — it explains the two-part
-architecture, what's portable vs app-coupled, and the docs reading order
-(`docs/` = contracts, `v3_docs/` = the canonical simulation model + decisions).
+1. [00_START_HERE.md](00_START_HERE.md) — orientation and ground rules.
+2. [v3_docs/SIMULATION_MODEL.md](v3_docs/SIMULATION_MODEL.md) — the model.
+3. [v3_docs/DECISIONS.md](v3_docs/DECISIONS.md) — before changing any behaviour.
+4. `code/tests/` — what the model is contractually held to.

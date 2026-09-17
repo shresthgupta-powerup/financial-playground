@@ -1,158 +1,217 @@
-# SIMULATION_MODEL — How the simulator actually works
+# SIMULATION_MODEL — how the simulator actually works
 
-Read this end-to-end at least once. After that, the routing in `CLAUDE.md` will tell you which section is relevant for a given question.
+Describes engine `v2grid+goaltaxequity+fixedstart` (2026-08-25). The earlier
+version of this document described the July 2026 handoff engine — glide-path
+chains and shared payout pools — which was retired on 2026-08-24
+(DECISIONS.md, "v2: the GOAL GRID replaces glide-path chains and shared
+pools"). Read `DECISIONS.md` for the why behind every section here.
 
 ## The big picture
 
-`find_retirement_date()` is solver-only: a binary search over months in `[current_date, death_date]` for the earliest date that makes `run_simulation()` succeed (all routed through `run_simulation()`).
+`find_retirement_date(config)` is a solver: a binary search over months in
+`[current_date, death_date]` for the earliest month at which
+`run_simulation()` succeeds. It validates the config first
+(`validate_plan_config`) and returns `{success, retirement_date, failure}`.
 
-Returns a dict: `{success, retirement_date, failure}`. (`failure` is reserved/always `None` here — the UI re-runs the latest date for diagnostics.)
+`run_simulation(config, retirement_date, instrument_params)` is a
+deterministic, single-path simulation on a **month grid** (every date is the
+first of a month). It returns
+`(success, final_trans_df, failure_details, pool_movements_df, goal_dfs, comprehensive_df)`.
 
-`run_simulation(config, retirement_date, instrument_params, glide_paths)` for a candidate retirement date executes this pipeline:
+Pipeline:
 
-1. **Resolve linked goal start_dates.** Any goal with `start_date_mode='At retirement'` gets `start_date = retirement_date`. Others keep their fixed date.
-2. **Build Non-replenishing goal cashflows.** For each Non-replenishing goal (`expand_recurring_goal_to_tranches()`), one tranche per occurrence. Each tranche becomes its own chain through `calculate_goal_cashflows()` — same chain math as before.
-3. **Build NAV series** for Core Corpus, Debt, Hybrid via `generate_pseudo_nav()`.
-4. **Build Investment series** (`calculate_investment_cashflows()`) — one monthly series summed across all `investment_streams`, over the full sim horizon. Each stream runs from its start to its end, where the end is `retirement_date` (for `end_date_mode='At retirement'`, exclusive of the retirement month) or `stream.end_date` (for `Fixed`, inclusive, never capped at retirement), inflated by its step-up calendar.
-5. **Net investment against payouts** (`net_investment_against_payouts()`) — bucket investment and Replenishing payouts by calendar month and net them: investment funds each month's payouts first. Produces `net_payouts_df` (the balance the pool must fund = `max(0, payout − investment)`) and `surplus_investment_df` (investment left over = `max(0, investment − payout)`). Aggregate monthly; no stream→goal matching.
-6. **Build Replenishing payouts schedule** (`compute_replenishing_payouts()`) — for every Replenishing goal, expand into per-occurrence FV amounts; sum across goals month-by-month. (This is the *gross* schedule that step 5 nets investment against.)
-7. **Run the pool simulator** (`simulate_pool()`) — driven by the **net** payouts from step 5 (investment already funded its share directly). Runs only when some month's payout exceeds its investment; if investment covers everything, there is no pool. Annual refills from Core Corpus. If the Debt pool ever fails to fund a net payout, the simulation fails at that month.
-8. **Build Core Corpus transactions:** current corpus + **surplus** Investment (monthly, post-netting) + One-time Investments (one-off). Investment that directly funded a payout bypasses the corpus entirely (untaxed cash paying an expense).
-9. **Apply Core Corpus withdrawals:** Non-replenishing goal chain departures (`get_withdrawl_df`) + Pool refills (from step 7). Settled via `add_withdrawls_to_trans()` with FIFO tax-lot accounting. If Core Corpus depletes, the simulation fails.
-10. **Generate the month-by-month comprehensive dataframe** (`generate_comprehensive_view()`) for the UI.
+1. **Resolve goals.** A goal with `start_date_mode='At retirement'` takes the
+   candidate retirement month. Recurring goals' `end_mode`
+   (Occurrences / Fixed date / Lifetime) collapses to a concrete occurrence
+   count; Lifetime runs to the plan's lifetime end.
+2. **Goal specs.** Every goal expands into its payments (one per occurrence,
+   escalated — see *Escalation*). Goals get a display label (duplicate names
+   become "Name #2" so nothing is silently merged) and a **funding priority**:
+   non-negotiable first, then earliest first payment, then larger total.
+3. **Income and net-off.** Investment streams become one monthly series.
+   Each month's income pays that month's due goal payments first, in priority
+   order — untaxed, never entering the corpus. Only the balance of each
+   payment is provisioned, and only surplus income reaches the core corpus.
+4. **Grid slice plans.** For every payment still to be provisioned, the grid
+   yields its funding slices: which bucket, entering which month, converting
+   when, delivering what share. Each slice is sized by back-solving along its
+   route (see *Sizing*). The slices are also rendered in the chain-table shape
+   (`goal_dfs`) the advisor workbook reads.
+5. **Core inflows.** Opening corpus, surplus income, one-time investments.
+6. **Monthly settlement.** Core and every slice are FIFO tax-lot pools. Each
+   month: core inflows; hybrid→debt conversions due; provisioning entries
+   (Core → sleeve) in priority order, with a short month **retried** every
+   later month; then payments due, through a waterfall (own sleeves, then
+   Core, then every other sleeve in reverse priority). Failure is recorded
+   only when a due payment survives all of that — every pot empty.
+7. **Comprehensive view.** Month-end values of Core, total debt, total hybrid
+   and each goal's sleeves, priced from the settlement's unit balances, plus
+   the monthly income / payout attributions.
 
-Returns: `(success, final_trans_df, failure_details, pool_movements_df, goal_dfs, comprehensive_df)`.
+## Goals
 
-## Goals (the only outflow concept)
+Each goal: `{name, description, type, structure, start_date_mode, start_date,
+amount, frequency, occurrences | end_mode (+ end_date), inflation_percent}`,
+plus two derived fields.
 
-Each goal is `{name, description, type, nature, structure, start_date_mode, start_date, amount (PV), frequency, occurrences, inflation_percent}`.
+- **`type`** ∈ `Non-Negotiable | Semi-Negotiable | Negotiable` — the goal's
+  negotiability. Picks the grid column. Also orders funding.
+- **`structure`** ∈ `Lumpsum | Recurring`. Lumpsum: one payment. Recurring:
+  `occurrences` payments at `frequency` (`Monthly | Quarterly | Half-Yearly |
+  Annual`), or `end_mode` Fixed date / Lifetime resolved to a count.
+- **`amount`** — today's rupees, **per payment** for a recurring goal.
+- **`start_date_mode`** ∈ `Fixed | At retirement`.
+- **`payments_fixed_at_start`** — *derived by policy, never asked*: every
+  recurring goal is contract-fixed **except** income-like series — a goal
+  that starts at retirement or runs for Lifetime. See *Escalation*.
+- **`nature`** — *derived, informational only* (the model owner's §4.5):
+  "Replenishing" means the goal still has payments beyond its carve window
+  today, so a later plan carries it forward. Nothing in the engine branches
+  on it. The CRM contract carries `lifetime` and `payments_fixed_at_start`
+  instead.
 
-- **`type`** ∈ `Non-Negotiable | Semi-Negotiable | Negotiable` → which glide-path sheet to use (only matters for Non-replenishing).
-- **`nature`** ∈ `Non-replenishing | Replenishing` → which mechanism funds it.
-  - **Non-replenishing**: save up via a glide-path chain, spend, done. One chain per occurrence.
-  - **Replenishing**: corpus pays out periodically. Goes through the shared pool.
-- **`structure`** ∈ `Lumpsum | Recurring`.
-  - **Lumpsum**: one date, one amount. `amount` is PV (today); the simulator grows it to `start_date` at `inflation_percent`.
-  - **Recurring**: N occurrences at `frequency` (`Monthly | Quarterly | Half-Yearly | Annual`). `amount` is per-occurrence PV; each occurrence is grown to its own date at `inflation_percent`.
-- **`start_date_mode`** ∈ `Fixed | At retirement`. `At retirement` links the goal's start to the solver's retirement-date variable — useful for "monthly income starting whenever I retire" style goals.
-- **`inflation_percent`** does double duty: PV → FV from today to start_date *and* per-occurrence escalation thereafter. (Continuous compounding, applied per occurrence based on years from today.)
+### Escalation
 
-## Investment (one unified concept)
+Every payment is escalated from today at the goal's `inflation_percent`
+(365.25-day years) **to its own date** — unless `payments_fixed_at_start`,
+in which case the amount escalates only to the **first** payment and every
+payment equals it (an EMI is signed; college fees lock at admission).
+Income goals keep escalating, because income must track the cost of living.
+Retired alternative: the July doc's per-occurrence escalation for every goal
+nearly doubled a 20-year EMI (+89%); DECISIONS.md 2026-08-25 and 2026-08-27.
 
-`investment_streams` is a single list — salary, business, rent, pension, dividends all live here. There is **no** Active/Passive distinction; streams differ only in when they stop. Each stream:
+## The goal grid
 
-- **`amount`** — the monthly figure **as of the stream's `start_date`** (not today's rupees). Step-ups accrue from the start date onward.
-- **`start_date`**
-- **`end_date_mode`** ∈ `Fixed | At retirement`:
-  - **`At retirement`** → the stream stops *at* the retirement date the solver finds (exclusive of the retirement month). Use for salary / work income.
-  - **`Fixed`** → the stream runs through **`end_date`** exactly (inclusive) and is **never truncated at retirement**. Use for a stream with its own calendar (a lease, a fixed-term annuity).
-- **`step_up_percent`**, **`step_up_frequency`** (`Annual | Quarterly | Monthly`), **`step_up_date`** (calendar anchor; defaults to `current_date - 1 day`)
+Rows are whole years until the payment (`floor(days / 365.25)` — 365.25 is
+load-bearing and decides the row); columns are negotiability; each cell is
+the share of that payment that should be sitting in **debt / hybrid** at
+that distance.
 
-Step-ups are *discrete events* on `step_up_date` anniversaries. The amount on any date = `amount × (1 + step_up_percent)^N`, where `N` is the number of step-up events between the stream's `start_date` and that date.
+| years to payment | Non-negotiable | Semi-negotiable | Negotiable |
+|---|---|---|---|
+| 0–1 | 100% · 0% | 75% · 25% | 50% · 50% |
+| 1–2 | 75% · 25% | 50% · 25% | 30% · 40% |
+| 2–3 | 50% · 25% | 25% · 25% | 0% · 30% |
+| 3–4 | 25% · 25% | 0% · 25% | — |
+| 4–5 | 0% · 25% | — | — |
 
-Multiple overlapping streams allowed — each contributes its own series, all summed monthly. **Investment nets against Replenishing payouts first** (`net_investment_against_payouts`, aggregate per calendar month): investment funds that month's payouts directly (bypassing the corpus, untaxed), only the *surplus* flows into Core Corpus, and only the payout *balance* (`max(0, payout − investment)`) is left for the pool. So post-retirement investment that covers a payout neither earns the Core/equity return nor pays equity tax — it's cash paying an expense. Surplus investment that does reach Core earns the Core return and is taxed as equity on later withdrawal.
+Each column has its own **reach** — 5, 4, 3 years. A payment further out
+than its reach is the core corpus's job until it drifts into range. Only two
+buckets exist.
+
+### Slices and routes
+
+Reading the grid downward turns share *changes* into dated **events** per
+payment: a slice of new money enters a bucket the month the payment crosses
+into a new row; where a hybrid share *drops* (non-negotiable, final year)
+the hybrid slice **converts to debt** rather than fresh money entering. A
+plan that starts with a payment already inside its window gets a catch-up:
+the cumulative shares of the current row all enter at the plan start.
+
+### Sizing — path-consistent, after tax
+
+Each slice is sized by walking its route backwards from what it must
+deliver: per leg, `principal = need / (growth × (1 − tax) + tax)`, growth
+being the actual NAV ratio for that leg and tax the rate for that leg's
+holding period. So a non-negotiable payment's hybrid slice is sized for
+four years in hybrid, a taxed switch, then a year in debt, and delivers
+exactly its share **net of every tax on the way**. This deliberately differs
+from the model owner's document, which discounts each sleeve in place for the
+full distance and comes out ~10% light once tax is counted (DECISIONS.md
+2026-08-24). `goal_grid.py` keeps the doc-literal formula as the golden
+reference so the owner's worked tables still reproduce.
+
+## Taxation
+
+Every bucket is **equity-taxed** — the debt sleeve holds arbitrage funds:
+20% on gains held under a year, 12.5% beyond, with a **2-day year-boundary
+grace**: a redemption within two days of completing a year counts as
+long-term (the desk shifts the sale to cross the year). Applied at every
+decision site — FIFO lot redemptions, slice sizing, and the settlement.
+Tax is charged whenever money moves, not only when a goal is paid.
+(DECISIONS.md 2026-08-24, `+goaltaxequity`.)
+
+## Failure
+
+A month where Core cannot fully fund a provisioning entry is **not** a
+failure — the slice stays pending and re-sizes and retries every later
+month. Failure means a **due payment** is still short after draining its own
+sleeves, then Core, then every other goal's sleeves in reverse priority:
+every pot empty. The simulation records the first such month and continues,
+so diagnostics (workbook, CSV, comprehensive view) exist for infeasible
+plans. Retired alternative: the July engine failed the moment Core missed a
+chain entry, which declared 28 of 311 logged plans dead in their first month
+for goals two or three years out (DECISIONS.md 2026-08-24).
+
+## Investment streams
+
+`investment_streams` is a single list — salary, business, rent, pension all
+live here; streams differ only in when they stop. Each: `amount` (monthly,
+as of the stream's `start_date`), `start_date`, `end_date_mode` ∈
+`Fixed | At retirement` (`At retirement` stops at the solved month, exclusive;
+`Fixed` runs through `end_date` inclusive, never truncated), and a step-up
+(`step_up_percent`, `step_up_frequency`, `step_up_date` anchor) applied as
+discrete events on anniversaries. All streams sum monthly. Income nets
+against due goal payments first (step 3 above).
 
 ## One-time investments
 
-`one_time_investments = [{name, date, amount}]`. Amount is the **value on the date** (no PV adjustment — these are specific known events). Each one is a one-off positive inflow to Core Corpus on its date.
-
-One-time investments are *not* pushed to the advisor file — they live in our internal config only.
-
-## Glide paths (critical — read carefully)
-
-The format in `Glide Paths.xlsx` is **not** a target-allocation table. It is a **tranche-and-chain cashflow script**.
-
-Each sheet (`Non-Negotiable` / `Semi-Negotiable` / `Negotiable`) has one row per cashflow event. Columns:
-
-| Column | Meaning |
-|---|---|
-| `id` | Row identifier, unique within the sheet. |
-| `place` | Where the money sits: `hybrid`, `debt`, or `goal` (terminal). |
-| `years from inflow till end` | Years before goal-end that this row's money *arrives* in its place. |
-| `years from outflow till end` | Years before goal-end that this row's money *leaves* its place (NaN for `goal` rows). |
-| `inflow_from` | Either `core corpus` (source is the Core Corpus) or another row's `id` (chain link). |
-| `outflow_to` | The `id` this row's money flows into (NaN for `goal` rows). |
-| `% of goal value` | Fraction of the total goal target that this chain delivers. The `goal` rows' percentages must sum to 100. |
-
-**Reading a chain**: each goal row (`place='goal'`) is the endpoint of a chain. Walk backwards via `inflow_from`. Example:
-- `id=3, place=goal, inflow_from=2, 25%` ← receives at year 0 (goal end)
-- `id=2, place=debt, inflow_from=1, inflow=2y, outflow=0y, 25%` ← held in debt from year -2 to year 0
-- `id=1, place=hybrid, inflow_from='core corpus', inflow=5y, outflow=2y, 25%` ← held in hybrid from year -5 to year -2, sourced from Core Corpus
-
-`calculate_goal_cashflows()` walks each chain backwards and back-solves the principal that Core Corpus has to provide so the tranche reaches the goal target net of holding-period taxes (STCG ≤ 1y, LTCG > 1y). The per-link math is in `calculate_required_inflow()` inside that function.
-
-**Glide paths are used only for Non-replenishing goals.** Replenishing goals use the shared pool mechanism (next section) — no glide path needed.
-
-**Editing**: changing a glide path means rewriting the chain rows, not just changing percentages. See DECISIONS.md and `GLIDE_PATHS_CHANGELOG.md` for the history.
-
-## Pool mechanics
-
-Implemented in `simulate_pool()` (`main_v2.py`).
-
-Two `InvestmentPool` instances: `Debt` (covers next 24 months of payouts) and `Hybrid` (covers months 25–60). Driven by the **net** Replenishing payouts schedule — gross payouts (summed across all Replenishing goals) *after* investment has funded its share each month (`net_investment_against_payouts`). Investment is netted *before* the pool; the pool only ever sees the balance, and refills that balance from Core Corpus. If investment fully covers payouts, the pool is never created.
-
-The pool runs from `sim_start = min(first_net_payout, retirement_date)` to `final_date`. Pre-retirement Replenishing goals are supported (e.g., a SWP starting before retirement) — Core Corpus funds the pool as needed.
-
-At the start of each annual cycle (`sim_date`):
-
-1. Compute `target_debt_val` = PV at `sim_date` of net payouts for the next 24 months at the Debt return + STCG/LTCG. Same for `target_hybrid_val` over months 25–60.
-2. Compare to current market value of each pool **plus latent unrealised tax** (the pool needs to be "big enough" so that after taxes it covers the target).
-3. If Hybrid has surplus and Debt has shortfall: transfer Hybrid → Debt first (avoids unnecessary Core withdrawals).
-4. Refill any remaining Debt shortfall from Core Corpus (`core_replenishments`).
-5. Refill Hybrid shortfall from Core Corpus.
-6. Loop the next 12 months: withdraw the full month `payout` from Debt. If Debt redemption returns `fully_funded=False`, the simulation fails at that month.
+`one_time_investments = [{name, date, amount}]` — value on the date, no PV
+adjustment; each is a one-off inflow to Core on its date.
 
 ## Tax-lot accounting
 
-`InvestmentPool` and the `add_withdrawls_to_trans()` Core-Corpus path both use **FIFO tax lots**:
-- Each investment creates a `TaxLot(date, units, purchase_price_per_unit)`.
-- Redemptions consume lots in FIFO order. Per-lot tax = `gain × (STCG if holding_days ≤ 365 else LTCG)`.
-- Two redemption modes: `redeem_net_amount(target_net)` (back-solve units to land on a target post-tax amount) and `redeem_gross_amount(target_gross)` (just sell `target_gross` worth, tax falls out as side-effect).
+`InvestmentPool` (Core and every slice) keeps FIFO `TaxLot`s. Redemptions
+consume lots in order; per-lot tax = gain × rate by holding period (with the
+grace above). `redeem_net_amount(target)` back-solves units to land on a
+post-tax amount (used for provisioning and payments); `redeem_gross_amount`
+sells a gross value (used for conversions).
 
-## Retirement-date solver (binary search)
+## Retirement-date solver
 
-`_solver_search()` searches months in `[current_date, death_date]` (Fixed investment streams are retirement-independent, so they no longer bound the search):
+`_solver_search()` binary-searches months in `[current_date, death_date]`,
+recording the earliest success. If nothing depends on the retirement date —
+no stream ending `At retirement` and no goal starting there — it is a single
+feasibility check at `current_date`. Chosen-date mode (the UI's "At a chosen
+date") runs one simulation at that month and, if infeasible, searches the
+flat extra monthly SIP that makes it feasible, verified by a full run.
 
-```
-low = current month
-high = capped death/end month
-while low <= high:
-    mid = (low + high) // 2
-    if run_simulation(retirement_date=mid).success:
-        record mid; try earlier (high = mid - 1)
-    else:
-        need more time (low = mid + 1)
-```
+## Outputs
 
-Result is the earliest first-of-month that succeeds, or `None` if no month in range works.
-
-If nothing is tied to the retirement date — no investment stream with `end_date_mode='At retirement'` **and** no goal with `start_date_mode='At retirement'` — the solver short-circuits to a single feasibility check at `current_date` ("already retired" mode).
-
-## Advisor export
-
-`advisor_export.build_advisor_workbook(config, result, comprehensive_df=, snapshot=)` produces an Excel byte stream with these sheets:
-
-- **Personal & Corpus** — key-value pairs for date / age / lifetime / corpus.
-- **Investment Streams**, **One-time Investments** — our own input shapes (one Investment Streams sheet with an End Mode / End Date column).
-- **Goals** — matches the advisor file's column layout exactly. Amounts are converted PV → FV at goal start_date. `Lumpsum` uses `Goal_amt_total`; `Recurring` uses `Goal_amt_per_occurrence`.
-- **Picklists** — mirrors the advisor file's picklist sheet for downstream validation.
-- **Simulation Result** — mode, success, retirement date, earliest feasible, plus the retirement snapshot.
-- **Comprehensive Monthly** — the full month-by-month wealth view.
-
-This export is one-way (us → advisor). We don't (yet) ingest the advisor's Excel back as a config.
+- `final_trans_df` — Core transactions (inflows, provisioning redemptions,
+  payment redemptions) with tax.
+- `pool_movements_df` — monthly debt/hybrid totals and flows.
+- `goal_dfs` — per goal, the slices in chain-table shape (`inflow_from`,
+  `inflow_date`, `outflow_date`, `place`, amounts, tax) for the workbook's
+  action plan.
+- `comprehensive_df` — month-end `Core Corpus Value`, `Debt Pool Value`,
+  `Hybrid Pool Value` (totals across goals) and `<goal> Debt/Hybrid Value`
+  (the per-goal breakdown of the same money — never add both), plus
+  `Investment`, `Replenishing Payouts` (all goal payouts), and the netting
+  attributions.
 
 ## Date discipline
 
-There is a single nanosecond dtype constant `_NS_DTYPE = "datetime64[ns]"` at the top of `main_v2.py` and two helpers:
-- `_ensure_date_ns(df)` — cast `df['Date']` to `datetime64[ns]` in place.
-- `_ts(val)` — return a `pd.Timestamp` at `[ns]` resolution.
-
-Every DataFrame with a `Date` column must use this resolution before any `merge_asof`. Newer pandas (>=3.0) is stricter about cross-resolution merges; the pin in `requirements.txt` exists because Streamlit Cloud previously resolved an older version that broke this.
+`_NS_DTYPE = "datetime64[ns]"`; every `Date` column is cast with
+`_ensure_date_ns` before any `merge_asof`. All input dates are snapped to
+the first of the month (`_normalise_config_dates`) at the engine entry.
 
 ## Things that look weird but are intentional
 
-- **`core_corpus`, `equity`, and `hybrid` all default to similar returns (12%/12%/10%).** They're conceptually different but the model uses the same number unless overridden. See DECISIONS.md 2026-05-21 entry.
-- **`generate_pseudo_nav()` produces a smooth compounding curve, not real NAVs.** Deliberate: deterministic single-path simulation.
-- **Goal `% of goal value` sums to 100 across `goal` rows, not across all rows.** Inflow/debt/hybrid rows carry the same percentage as their downstream goal row — that's how the back-solve walks the chain.
-- **Recurring goals fan out into N internal tranches** (one per occurrence). A `Recurring` Non-replenishing goal with 4 occurrences runs the chain math 4 times, each ending at a different occurrence date. The UI shows them under one user-facing goal name.
-- **The retirement-income concept does not exist as code** — it's just a `Replenishing Recurring` goal with `start_date_mode='At retirement'`. If you find yourself adding a "retirement income" special case, stop and reconsider.
+- **There is no "retirement income" code path.** It is a recurring goal that
+  starts at retirement and runs for Lifetime; the policy classifies it as
+  income (keeps escalating) from its shape.
+- **`Debt Pool Value` equals the sum of the per-goal debt columns.** Two
+  views of one balance. A wealth total is Core + Debt + Hybrid only
+  (DECISIONS.md 2026-08-25 — this was double-counted once).
+- **A first movement can land a month after the calendar anniversary.**
+  1,096 days is ≥ 3 × 365.25, so a 3-year reach on a June payment first
+  moves in July. Tests pin this.
+- **The doc-literal calculator disagrees with the engine on purpose.**
+  `goal_grid.invest_today` reproduces the model owner's tables; the engine
+  sizes path-consistently and after tax.
+- **`glide_paths.py` still exists.** The v1 glide-path data is retired but
+  the module and `GLIDEPATH_VERSION` are exported for compatibility;
+  `run_simulation` accepts and ignores a `glide_paths` argument.
+- **`generate_pseudo_nav` is a smooth compounding curve**, not real NAVs.
+  Deterministic single-path simulation is the design.
