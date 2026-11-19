@@ -20,7 +20,7 @@ from app.planning.engine import (  # noqa: E402
 )
 from app.planning.goal_grid import GOAL_REACH_YEARS  # noqa: E402
 from app.planning.parking import (  # noqa: E402
-    STATUS_COMPLETED, STATUS_NOT_STARTED, plan_purposes,
+    PARKING_PARAMS, STATUS_COMPLETED, STATUS_NOT_STARTED, plan_purposes,
 )
 
 st.set_page_config(page_title="Goal parking", page_icon="🅿️", layout="wide")
@@ -156,7 +156,7 @@ st.caption(
 )
 
 with st.expander("How to read this — and the assumptions behind every number"):
-    _dp = _DEFAULT_INSTRUMENT_PARAMS
+    _dp = PARKING_PARAMS
     st.markdown(
         "**These are lump movements, not a monthly SIP.** The grid moves money "
         "out of the core corpus in dated lumps: when a payment comes within reach, "
@@ -178,7 +178,9 @@ with st.expander("How to read this — and the assumptions behind every number")
         "escalate only to their first payment, then stay flat (EMIs, admission-locked "
         "fees); income goals keep escalating.\n\n"
         f"**Returns:** debt {_dp['debt']['return'] * 100:g}%, hybrid "
-        f"{_dp['hybrid']['return'] * 100:g}%. **Tax** on every movement and payout, "
+        f"{_dp['hybrid']['return'] * 100:g}% (the goal grid's rate; the retirement "
+        f"simulation still grows hybrid at {_DEFAULT_INSTRUMENT_PARAMS['hybrid']['return'] * 100:g}%, "
+        "so its hybrid lumps are slightly smaller). **Tax** on every movement and payout, "
         f"equity rates for all buckets (the debt sleeve holds arbitrage funds): "
         f"{_dp['debt']['stcg_tax'] * 100:g}% under a year, "
         f"{_dp['debt']['ltcg_tax'] * 100:g}% beyond, with a {LTCG_GRACE_DAYS}-day "

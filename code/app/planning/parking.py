@@ -32,7 +32,16 @@ from .engine import (
     _nav_value,
     expand_recurring_goal_to_tranches,
 )
+from .goal_grid import DEFAULT_HYBRID_GROWTH
 from .grid_engine import grid_slice_plan, slice_principal
+
+# Goal parking sizes its lumps with hybrid at 9% (Kaivalya, 19-Nov-2026): the grid
+# calculator's rate (goal_grid.DEFAULT_HYBRID_GROWTH), so the amount due (Y' in goal
+# tracking) and the sizing formula agree. The retirement simulator's own default
+# (engine._DEFAULT_INSTRUMENT_PARAMS, hybrid 10%) is NOT changed by this, so the
+# simulator's hybrid lumps are slightly smaller than the ones reported here.
+PARKING_PARAMS = {k: dict(v) for k, v in _DEFAULT_INSTRUMENT_PARAMS.items()}
+PARKING_PARAMS["hybrid"]["return"] = DEFAULT_HYBRID_GROWTH
 
 _NEGOTIABILITY = {
     "non_negotiable": "Non-Negotiable",
@@ -109,7 +118,7 @@ def goal_from_purpose_row(row):
     }
 
 
-def parking_plan(goal, as_of, params=_DEFAULT_INSTRUMENT_PARAMS):
+def parking_plan(goal, as_of, params=PARKING_PARAMS):
     """The dated movements the grid requires for one goal, seen from *as_of*.
 
     Returns a dict:
@@ -201,7 +210,7 @@ def parking_plan(goal, as_of, params=_DEFAULT_INSTRUMENT_PARAMS):
             "monthly": monthly}
 
 
-def plan_purposes(rows, as_of, params=_DEFAULT_INSTRUMENT_PARAMS):
+def plan_purposes(rows, as_of, params=PARKING_PARAMS):
     """Plans for every ACTIVE goal row, plus family-level totals.
 
     Returns (plans, totals). ``totals`` sums the due-now lumps across goals
