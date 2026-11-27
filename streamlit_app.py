@@ -885,50 +885,48 @@ def _goal_outflow_rows(config: dict, resolve_date, death_date) -> tuple[list, fl
     return rows, grand
 
 
-def add_summary_sheet(xlsx_bytes: bytes, config: dict, *, kind: str,
-                      retirement_date=None, age_at_retirement=None, failure=None,
-                      comp_df=None, snapshot=None, death_date=None,
-                      mode_info=None) -> bytes:
-    """Prepend a styled Summary sheet to the advisor workbook."""
-    try:
-        import io
-        from openpyxl import load_workbook
-        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+def summary_writer(config: dict, *, kind: str, retirement_date=None,
+                   age_at_retirement=None, failure=None, comp_df=None,
+                   snapshot=None, death_date=None, mode_info=None):
+    """The Summary sheet (first tab) as a callback for build_advisor_workbook.
 
-        NAVY, GOLD = "16294B", "C9A227"
+    Every number on it is a FORMULA reading the sheets behind it (2026-11-27):
+    wealth from Comprehensive Monthly's Total Wealth column, the snapshot
+    from Simulation Result, goal costs from Goals and Goal Payments, money
+    in from the Investment Schedule. Totals are aggregates only - the
+    per-goal debt/hybrid columns are a breakdown of the same money. (The
+    pasted-value version summed every "...Value" column for plan-end and
+    peak wealth and so double-counted goal money there.)
+    """
+    def write(bk, ws, refs):
         GREEN_BG, GREEN_TX = "E4F2E8", "1E6B3A"
         RED_BG, RED_TX = "FAE6E4", "9C2B23"
-        GREY_BG = "F2F5F9"
-        thin = Side(style="thin", color="C9D1DC")
-        box = Border(left=thin, right=thin, top=thin, bottom=thin)
+        NAVY, GREY_BG, INK, MUTED = "16294B", "F2F5F9", "1C2430", "5A6472"
+        for j, w in enumerate([30, 17, 15, 15, 13, 11, 15, 16, 16]):
+            ws.set_column(j, j, w)
 
-        wb = load_workbook(io.BytesIO(xlsx_bytes))
-        ws = wb.create_sheet("Summary", 0)
-        widths = {"A": 30, "B": 17, "C": 15, "D": 15, "E": 13, "F": 11,
-                  "G": 15, "H": 16, "I": 16}
-        for col, w in widths.items():
-            ws.column_dimensions[col].width = w
+        def f(kind_="text", **props):
+            base = {"font_name": "Calibri", "font_size": 10, "font_color": INK,
+                    "valign": "vcenter", "text_wrap": True}
+            base.update(props)
+            return bk.fmt(kind_, "plain", **base)
 
-        def put(cell, value, *, bold=False, size=11, color="1C2430", fill=None,
-                align="left", italic=False, border=False):
-            c = ws[cell]
-            c.value = value
-            c.font = Font(name="Calibri", bold=bold, size=size, color=color,
-                          italic=italic)
-            if fill:
-                c.fill = PatternFill("solid", start_color=fill)
-            c.alignment = Alignment(horizontal=align, vertical="center",
-                                    wrap_text=True)
-            if border:
-                c.border = box
-            return c
+        def merged(r, text, **props):
+            ws.merge_range(r, 0, r, 8, text, f(**props))
 
-        # Title + identity
-        ws.merge_cells("A1:I1")
-        put("A1", "FINANCIAL PLAN — SUMMARY", bold=True, size=16,
-            color="FFFFFF", fill=NAVY)
-        ws.row_dimensions[1].height = 26
-        ws.merge_cells("A2:I2")
+        def label(r, c, text, **props):
+            ws.write_string(r, c, text, f(font_color=MUTED, **props))
+
+        def num(r, c, formula, cached, kind_="inr", **props):
+            ws.write_formula(r, c, "=" + formula, f(kind_, **{"bold": True, **props}),
+                             _cache_for(cached))
+
+        current_date = pd.Timestamp(config["current_date"]).replace(day=1)
+        m = refs.get("monthly")
+
+        merged(0, "FINANCIAL PLAN — SUMMARY", bold=True, font_size=16,
+               font_color="FFFFFF", bg_color=NAVY)
+        ws.set_row(0, 26)
         ident = [config.get("client_name") or "—"]
         if config.get("phone"):
             ident.append(f"phone {config['phone']}")
@@ -940,22 +938,21 @@ def add_summary_sheet(xlsx_bytes: bytes, config: dict, *, kind: str,
         ]
         if config.get("simulation_id"):
             ident.append(config["simulation_id"])
-        put("A2", "   ·   ".join(ident), italic=True, size=9, color="5A6472")
+        merged(1, "   ·   ".join(ident), italic=True, font_size=9, font_color=MUTED)
 
         # Verdict banner
-        ws.merge_cells("A4:I4")
-        ws.row_dimensions[4].height = 24
+        ws.set_row(3, 24)
         mi = mode_info or {}
         if kind == "success" and mi.get("target_age") is not None:
             extra = (f"  ·  earliest possible: {fmt_mon_yyyy(mi['earliest'])}"
                      if mi.get("earliest") is not None else "")
-            put("A4", f"FEASIBLE at chosen date {fmt_mon_yyyy(retirement_date)} "
+            merged(3, f"FEASIBLE at chosen date {fmt_mon_yyyy(retirement_date)} "
                       f"(age {mi['target_age']:.1f}){extra}",
-                bold=True, size=13, color=GREEN_TX, fill=GREEN_BG)
+                   bold=True, font_size=13, font_color=GREEN_TX, bg_color=GREEN_BG)
         elif kind == "success":
-            put("A4", f"FEASIBLE — earliest retirement {fmt_mon_yyyy(retirement_date)}"
+            merged(3, f"FEASIBLE — earliest retirement {fmt_mon_yyyy(retirement_date)}"
                       f" (age {age_at_retirement:.1f})",
-                bold=True, size=13, color=GREEN_TX, fill=GREEN_BG)
+                   bold=True, font_size=13, font_color=GREEN_TX, bg_color=GREEN_BG)
         elif kind == "target_infeasible":
             sip = mi.get("sip_needed")
             if sip:
@@ -970,139 +967,177 @@ def add_summary_sheet(xlsx_bytes: bytes, config: dict, *, kind: str,
                        f"SIP alone; revisit goal amounts or dates")
             if mi.get("earliest") is not None:
                 msg += f"  ·  current plan supports {fmt_mon_yyyy(mi['earliest'])}"
-            put("A4", msg, bold=True, size=12, color=RED_TX, fill=RED_BG)
+            merged(3, msg, bold=True, font_size=12, font_color=RED_TX, bg_color=RED_BG)
         else:
-            f = failure or {}
-            when = fmt_mon_yyyy(f["date"]) if f.get("date") else "—"
-            put("A4", f"NOT FUNDABLE within the plan horizon — first failure "
-                      f"{when}: {f.get('description', 'corpus depletion')} "
+            fl = failure or {}
+            when = fmt_mon_yyyy(fl["date"]) if fl.get("date") else "—"
+            merged(3, f"NOT FUNDABLE within the plan horizon — first failure "
+                      f"{when}: {fl.get('description', 'corpus depletion')} "
                       f"(diagnostic run at latest possible retirement)",
-                bold=True, size=12, color=RED_TX, fill=RED_BG)
+                   bold=True, font_size=12, font_color=RED_TX, bg_color=RED_BG)
 
         # Key numbers
-        put("A6", "KEY NUMBERS", bold=True, color=NAVY, fill=GREY_BG)
-        ws.merge_cells("A6:I6")
-        current_date = pd.Timestamp(config["current_date"])
+        merged(5, "KEY NUMBERS", bold=True, font_color=NAVY, bg_color=GREY_BG)
         monthly_inv = sum(float(s.get("amount", 0) or 0)
                           for s in config.get("investment_streams") or []
-                          if pd.Timestamp(s["start_date"]) <= current_date)
-        pairs = [("Current corpus", format_inr(config.get("current_corpus", 0))),
-                 ("Monthly investment today", format_inr(monthly_inv))]
-        totals = None
-        if comp_df is not None and not comp_df.empty:
-            df = comp_df.copy()
-            df["Date"] = pd.to_datetime(df["Date"])
-            vc = [c for c in df.columns if c.endswith("Value")]
-            totals = df[vc].fillna(0).sum(axis=1)
-            peak_i = totals.idxmax()
+                          if pd.Timestamp(s["start_date"]).replace(day=1) <= current_date)
+        pairs = [("Current corpus", "CurrentCorpus", float(config.get("current_corpus", 0)), "inr"),
+                 ("Monthly investment today", 'SUMIFS(StreamAmount,StreamStart,"<="&CurrentDate)',
+                  monthly_inv, "inr")]
+        if m is not None:
+            dates, total = m["dates"], m["total"]
             if kind == "success":
                 years = (pd.Timestamp(retirement_date) - current_date).days / 365.25
-                pairs.append(("Years to retirement", f"{years:.1f}"))
-                if snapshot:
-                    pairs.append(("Wealth at retirement", format_inr(snapshot["total"])))
+                pairs.append(("Years to retirement", "(RetirementDate-CurrentDate)/365.25",
+                              years, "num1"))
+                snap = refs.get("snapshot")
+                if snap and "total" in snap:
+                    pairs.append(("Wealth at retirement", snap["total"][0],
+                                  snap["total"][1], "inr"))
+            peak_i = int(max(range(len(total)), key=lambda i: (total[i], -i)))
+            tr = m["total_range"]
             pairs += [
-                ("Wealth at plan end", format_inr(float(totals.iloc[-1]))),
-                ("Peak wealth", f"{format_inr(float(totals.loc[peak_i]))}"
-                                f"  ({df['Date'].loc[peak_i].strftime('%b %Y')})"),
+                ("Wealth at plan end", m["total_last_ref"], total[-1], "inr"),
+                ("Peak wealth", f"MAX({tr})", total[peak_i], "inr"),
+                ("Peak wealth month", f"INDEX({m['date_range']},MATCH(MAX({tr}),{tr},0))",
+                 dates[peak_i], "date"),
             ]
-            if "Investment" in df.columns:
-                upto = (df["Date"] <= pd.Timestamp(retirement_date)) \
-                    if kind == "success" else pd.Series(True, index=df.index)
-                pairs.append(("Total investments (to retirement)"
-                              if kind == "success" else "Total investments (horizon)",
-                              format_inr(float(df.loc[upto, "Investment"].fillna(0).sum()))))
+            if m.get("investment_range"):
+                inv = m["investment"]
+                if kind == "success":
+                    ret = pd.Timestamp(retirement_date)
+                    pairs.append(("Total investments (to retirement)",
+                                  f'SUMIFS({m["investment_range"]},{m["date_range"]},"<="&RetirementDate)',
+                                  sum(v for d, v in zip(dates, inv) if d <= ret), "inr"))
+                else:
+                    pairs.append(("Total investments (horizon)", f"SUM({m['investment_range']})",
+                                  sum(inv), "inr"))
         one_time_total = sum(float(w.get("amount", 0) or 0)
                              for w in config.get("one_time_investments") or [])
         if one_time_total:
-            pairs.append(("One-time investments", format_inr(one_time_total)))
-        r = 7
-        for i, (label, value) in enumerate(pairs):
-            col = "A" if i % 2 == 0 else "F"
-            vcol = "B" if i % 2 == 0 else "G"
-            put(f"{col}{r}", label, size=10, color="5A6472")
-            put(f"{vcol}{r}", value, bold=True, size=10)
+            pairs.append(("One-time investments", "SUM(OneTimeAmount)", one_time_total, "inr"))
+        r = 6
+        for i, (lab, formula, cached, kind_) in enumerate(pairs):
+            lc, vc = (0, 1) if i % 2 == 0 else (5, 6)
+            label(r, lc, lab)
+            num(r, vc, formula, cached, kind_)
             if i % 2 == 1:
                 r += 1
         if len(pairs) % 2 == 1:
             r += 1
 
         # Snapshot split (success only)
-        if kind == "success" and snapshot:
+        snap = refs.get("snapshot")
+        if kind == "success" and snap:
             r += 1
-            put(f"A{r}", "WEALTH AT RETIREMENT — SPLIT", bold=True, color=NAVY,
-                fill=GREY_BG)
-            ws.merge_cells(f"A{r}:I{r}")
+            merged(r, "WEALTH AT RETIREMENT — SPLIT", bold=True, font_color=NAVY, bg_color=GREY_BG)
             r += 1
-            # goal_debt / goal_hybrid are the per-goal breakdown of the debt
-            # and hybrid rows above, not extra money - so they are labelled as
-            # a split and excluded from Total.
-            for label, key in [("Core corpus", "core"), ("Debt held for goals", "debt"),
-                               ("Hybrid held for goals", "hybrid"),
-                               ("  of which, by goal (debt)", "goal_debt"),
-                               ("  of which, by goal (hybrid)", "goal_hybrid"),
-                               ("Total", "total")]:
-                put(f"A{r}", label, size=10,
-                    color="5A6472" if key != "total" else "1C2430",
-                    bold=(key == "total"))
-                put(f"B{r}", format_inr(snapshot[key]), bold=(key == "total"), size=10)
+            for lab, key in _summary_split_rows(snap):
+                is_total = key == "total"
+                ws.write_string(r, 0, lab, f(font_color=INK if is_total else MUTED, bold=is_total))
+                num(r, 1, snap[key][0], snap[key][1], "inr", bold=is_total)
                 r += 1
 
         # Goals table
         r += 1
-        put(f"A{r}", "GOALS", bold=True, color=NAVY, fill=GREY_BG)
-        ws.merge_cells(f"A{r}:I{r}")
+        merged(r, "GOALS", bold=True, font_color=NAVY, bg_color=GREY_BG)
         r += 1
         if kind == "success":
             resolve_date = pd.Timestamp(retirement_date)
-        elif kind == "target_infeasible" and (mode_info or {}).get("chosen") is not None:
-            resolve_date = pd.Timestamp(mode_info["chosen"])
+        elif kind == "target_infeasible" and mi.get("chosen") is not None:
+            resolve_date = pd.Timestamp(mi["chosen"])
         else:
             resolve_date = pd.Timestamp(death_date)
         goal_rows, grand = _goal_outflow_rows(config, resolve_date, death_date)
-        headers = ["Goal", "Type", "Nature", "Structure", "Starts", "Payments",
-                   "Amount (today's ₹)", "Cost at start (FV)", "Total outflow (FV)"]
-        for j, h in enumerate(headers):
-            put(f"{chr(65 + j)}{r}", h, bold=True, size=9, color="FFFFFF",
-                fill=NAVY, border=True)
+        heads = ["Goal", "Type", "Nature", "Structure", "Starts", "Payments",
+                 "Amount (today's ₹)", "Cost at start (FV)", "Total outflow (FV)"]
+        hf = f(bold=True, font_size=9, font_color="FFFFFF", bg_color=NAVY,
+               border=1, border_color="C9D1DC")
+        for j, h in enumerate(heads):
+            ws.write_string(r, j, h, hf)
         r += 1
-        for g in goal_rows:
-            vals = [g["name"], g["type"], g["nature"], g["structure"], g["starts"],
-                    g["payments"], format_inr(g["pv"]), format_inr(g["fv_first"]),
-                    format_inr(g["total_fv"])]
-            for j, v in enumerate(vals):
-                put(f"{chr(65 + j)}{r}", v, size=9, border=True,
-                    align="right" if j >= 5 else "left")
+        first_goal_row = r
+        for g, gref in zip(goal_rows, refs.get("goals") or []):
+            gid = gref["id"]
+            cnt = f'COUNTIF(PayGoal,"{gid}")'
+            cells = [
+                (gref["name_ref"], g["name"], "text"),
+                (gref["type_ref"], gref["type"], "text"),
+                (None, g["nature"], "text"),
+                (gref["structure_ref"], g["structure"], "text"),
+                (gref["start_ref"], gref["start"], "date"),
+                (cnt, g["payments"], "int"),
+                (gref["amount_ref"], g["pv"], "inr"),
+                (f'IF({cnt}=0,0,{gref["fv_ref"]})', g["fv_first"], "inr"),
+                (f'SUMIF(PayGoal,"{gid}",PayAmount)', g["total_fv"], "inr"),
+            ]
+            for j, (formula, cached, kind_) in enumerate(cells):
+                cf = f(kind_, font_size=9, border=1, border_color="C9D1DC",
+                       align="right" if j >= 5 else "left")
+                if formula is None:
+                    ws.write_string(r, j, str(cached), cf)
+                else:
+                    ws.write_formula(r, j, "=" + formula, cf, _cache_for(cached))
             r += 1
-        put(f"A{r}", "TOTAL", bold=True, size=9, border=True)
+        tf = f(bold=True, font_size=9, border=1, border_color="C9D1DC")
+        ws.write_string(r, 0, "TOTAL", tf)
         for j in range(1, 8):
-            put(f"{chr(65 + j)}{r}", "", border=True)
-        put(f"I{r}", format_inr(grand), bold=True, size=9, border=True, align="right")
+            ws.write_blank(r, j, None, tf)
+        total_cell = f"I{r + 1}"
+        ws.write_formula(r, 8, f"=SUM(I{first_goal_row + 1}:I{max(first_goal_row + 1, r)})",
+                         f("inr", bold=True, font_size=9, border=1, border_color="C9D1DC",
+                           align="right"), grand)
         r += 2
 
         # Money in vs money out
-        put(f"A{r}", "MONEY IN vs MONEY OUT (full horizon, future value)",
-            bold=True, color=NAVY, fill=GREY_BG)
-        ws.merge_cells(f"A{r}:I{r}")
+        merged(r, "MONEY IN vs MONEY OUT (full horizon, future value)",
+               bold=True, font_color=NAVY, bg_color=GREY_BG)
         r += 1
-        if comp_df is not None and not comp_df.empty and "Investment" in comp_df.columns:
-            inv_total = float(comp_df["Investment"].fillna(0).sum())
-            put(f"A{r}", "Total investment inflows", size=10, color="5A6472")
-            put(f"B{r}", format_inr(inv_total + one_time_total), bold=True, size=10)
+        if m is not None and m.get("investment_range"):
+            label(r, 0, "Total investment inflows")
+            num(r, 1, f"SUM({m['investment_range']})+SUM(OneTimeAmount)",
+                sum(m["investment"]) + one_time_total, "inr")
             r += 1
-        put(f"A{r}", "Total goal outflows", size=10, color="5A6472")
-        put(f"B{r}", format_inr(grand), bold=True, size=10)
+        label(r, 0, "Total goal outflows")
+        num(r, 1, total_cell, grand, "inr")
         r += 2
-        put(f"A{r}", "Amounts are engine-computed: goal costs grown from today's "
-                     "value at each goal's growth %; every figure matches the "
-                     "detailed sheets that follow.",
-            italic=True, size=8, color="5A6472")
-        ws.merge_cells(f"A{r}:I{r}")
+        ws.merge_range(r, 0, r, 8,
+                       "Every number above is a formula over the sheets that follow: wealth "
+                       "from Comprehensive Monthly (units x NAV), goal costs grown from today's "
+                       "value at each goal's growth %, investments from each stream's step-ups.",
+                       f(italic=True, font_size=8, font_color=MUTED))
+        r += 1
+        ws.merge_range(r, 0, r, 8,
+                       "Blue = a value typed in or produced by the simulation · Black = a formula "
+                       "(Ctrl+[ jumps to its source) · Editing an input here does not re-run the "
+                       "plan — see 'How to read'.",
+                       f(italic=True, font_size=8, font_color=MUTED))
 
-        buf = io.BytesIO()
-        wb.save(buf)
-        return buf.getvalue()
-    except Exception:
-        return xlsx_bytes  # never break the download over a summary problem
+    return write
+
+
+def _cache_for(v):
+    """A formula's cached result in the form XlsxWriter stores."""
+    if v is None:
+        return ""
+    if isinstance(v, pd.Timestamp) or (hasattr(v, "strftime") and not isinstance(v, str)):
+        return float((pd.Timestamp(v).normalize() - pd.Timestamp("1899-12-30")).days)
+    if isinstance(v, (int, float)):
+        return float(v)
+    return str(v)
+
+
+def _summary_split_rows(snap: dict) -> list:
+    """(label, snapshot key) rows of the wealth split, Total last.
+
+    goal_debt / goal_hybrid break the debt and hybrid rows down by goal; they
+    are labelled as a split and are not part of Total.
+    """
+    rows = [("Core corpus", "core"), ("Debt held for goals", "debt"),
+            ("Hybrid held for goals", "hybrid"),
+            ("  of which, by goal (debt)", "goal_debt"),
+            ("  of which, by goal (hybrid)", "goal_hybrid")]
+    return [(lab, key) for lab, key in rows if key in snap] + [("Total", "total")]
 
 
 # ── Version history (Google Sheet) ──────────────────────────────────────────
@@ -1682,12 +1717,12 @@ def run_plan_target(config: dict, progress=None) -> dict:
             config, {"success": True, "retirement_date": chosen, "failure": None},
             comprehensive_df=comp_df, snapshot=snapshot,
             goal_dfs=goal_dfs, pool_movements_df=pools_df,
-        )
-        workbook = add_summary_sheet(
-            workbook, config, kind="success", retirement_date=chosen,
-            age_at_retirement=target_age, comp_df=comp_df, snapshot=snapshot,
-            death_date=death_date, mode_info={"target_age": target_age,
-                                              "earliest": earliest},
+            instrument_params=instrument_params,
+            summary=summary_writer(
+                config, kind="success", retirement_date=chosen,
+                age_at_retirement=target_age, comp_df=comp_df, snapshot=snapshot,
+                death_date=death_date, mode_info={"target_age": target_age,
+                                                  "earliest": earliest}),
         )
         return {
             "kind": "success", "config": config,
@@ -1706,13 +1741,13 @@ def run_plan_target(config: dict, progress=None) -> dict:
         workbook = build_advisor_workbook(
             config, diag_result, comprehensive_df=comp_df, snapshot=None,
             goal_dfs=goal_dfs, pool_movements_df=pools_df,
-        )
-        workbook = add_summary_sheet(
-            workbook, config, kind="target_infeasible", failure=failure,
-            comp_df=comp_df, death_date=death_date,
-            mode_info={"target_age": target_age, "chosen": chosen,
-                       "earliest": earliest, "sip_needed": sip,
-                       "monthly_now": monthly_investment_today(config)},
+            instrument_params=instrument_params,
+            summary=summary_writer(
+                config, kind="target_infeasible", failure=failure,
+                comp_df=comp_df, death_date=death_date,
+                mode_info={"target_age": target_age, "chosen": chosen,
+                           "earliest": earliest, "sip_needed": sip,
+                           "monthly_now": monthly_investment_today(config)}),
         )
     except Exception:
         workbook = None
@@ -1764,10 +1799,10 @@ def run_plan(config: dict, progress=None) -> dict:
             workbook = build_advisor_workbook(
                 config, diag_result, comprehensive_df=comp_df, snapshot=None,
                 goal_dfs=goal_dfs, pool_movements_df=pools_df,
-            )
-            workbook = add_summary_sheet(
-                workbook, config, kind="infeasible", failure=failure,
-                comp_df=comp_df, death_date=death_date,
+                instrument_params=instrument_params,
+                summary=summary_writer(
+                    config, kind="infeasible", failure=failure,
+                    comp_df=comp_df, death_date=death_date),
             )
         except Exception:
             workbook = None  # degrade to no workbook rather than a dead screen
@@ -1793,11 +1828,11 @@ def run_plan(config: dict, progress=None) -> dict:
     workbook = build_advisor_workbook(
         config, solved, comprehensive_df=comp_df, snapshot=snapshot,
         goal_dfs=goal_dfs, pool_movements_df=pools_df,
-    )
-    workbook = add_summary_sheet(
-        workbook, config, kind="success", retirement_date=retirement_date,
-        age_at_retirement=age_at_ret, comp_df=comp_df, snapshot=snapshot,
-        death_date=death_date,
+        instrument_params=instrument_params,
+        summary=summary_writer(
+            config, kind="success", retirement_date=retirement_date,
+            age_at_retirement=age_at_ret, comp_df=comp_df, snapshot=snapshot,
+            death_date=death_date),
     )
     return {
         "kind": "success",

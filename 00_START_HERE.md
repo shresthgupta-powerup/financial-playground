@@ -35,7 +35,7 @@ pip install -r requirements.txt
 streamlit run streamlit_app.py
 pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py \
        code/tests/test_planning_oracle.py code/tests/test_crm_contract.py \
-       code/tests/test_parking.py -q        # 174 passed expected
+       code/tests/test_parking.py code/tests/test_advisor_workbook.py -q   # 187 passed expected
 ```
 
 ## What's in the box
@@ -49,8 +49,9 @@ pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py \
 | `code/app/planning/goal_grid.py` | doc-literal reference calculator (golden tests vs the model owner's tables) |
 | `code/app/planning/parking.py` | parking schedule from a CRM goal row |
 | `code/app/planning/validation.py`, `schemas.py` | input rules, risk-profile → core return |
-| `code/app/planning/advisor_export.py` | advisor workbook |
-| `code/tests/` | executable spec (five files, 174 tests) |
+| `code/app/planning/advisor_export.py` | advisor workbook: formulas with cached results, blue values / black formulas (DECISIONS 2026-11-27) |
+| `code/tests/` | executable spec (six files, 187 tests) |
+| `code/tools/verify_workbook_in_excel.py` | recalculates a downloaded workbook in real Excel and checks every formula (Windows + Excel) |
 | `crm_samples/` | CRM goals-contract samples + field notes |
 | `v3_docs/SIMULATION_MODEL.md` | **canonical: how the model works** |
 | `v3_docs/DECISIONS.md` | **canonical: why**, newest first, with measured impact |

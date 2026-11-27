@@ -45,10 +45,10 @@ streamlit run streamlit_app.py
 Tests (nothing but the pip install above):
 
 ```
-pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py code/tests/test_planning_oracle.py code/tests/test_crm_contract.py code/tests/test_parking.py -q
+pytest code/tests/test_planning_engine.py code/tests/test_goal_grid.py code/tests/test_planning_oracle.py code/tests/test_crm_contract.py code/tests/test_parking.py code/tests/test_advisor_workbook.py -q
 ```
 
-174 passed expected (~90s). `test_planning_invariants.py` needs `psycopg2`
+187 passed expected (~90s). `test_planning_invariants.py` needs `psycopg2`
 (an app-side dependency) and fails collection without it — pre-existing,
 unrelated to the model.
 

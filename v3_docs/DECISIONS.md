@@ -6,6 +6,68 @@ This file is seeded from the commit history that's actually in the repo today (2
 
 ---
 
+## 2026-11-27 - The advisor workbook carries formulas, not pasted values
+
+**What:** every Excel download is now built with live formulas wherever a
+number follows from other cells (ask from Aditya; Shresth: "anywhere we can
+put formulas in the excel we should", for the deployed planner and the
+trial alike). The write layer of `advisor_export.py` was rebuilt on
+XlsxWriter; the movement logic (Action Plan chain walk) is unchanged.
+
+- **Blue = values, black = formulas.** Values are what the client entered
+  and what only the simulation can produce: the solved retirement date, the
+  units each pot holds each month (FIFO lots, tax, grid timing, retries,
+  raids), each movement's gross and tax, the pools' inflows and outflows.
+  Everything else is a formula: each pot's NAV from its return
+  (`100 x (1 + r) ^ (days / 365)`), every rupee value as units x NAV,
+  totals, goal amounts grown at inflation, every payment, each month's
+  investment from every stream's step-ups, the income-vs-payment netting,
+  pool balances rolled forward, the snapshot at retirement, the Summary.
+- **New sheets:** Goal Payments (one row per payment), Investment Schedule
+  (one column per stream), Units (engine), How to read. Personal & Corpus
+  gains the model assumptions (returns, tax rates, plan end) as named cells
+  (`CurrentDate`, `CoreReturn`, `RetirementDate`, `PayAmount`...). Goals
+  gains the inputs its formulas read, appended after the old columns so the
+  old layout is untouched. Dates are real dates shown `mmm yyyy`.
+- **Every formula carries its result** (XlsxWriter cached value), so the
+  file shows numbers where nothing recalculates: Excel's Protected View for
+  downloads, mail and chat previews, pandas.
+- **Every formula column is replicated in Python and checked against the
+  engine before it is written** (`_close`); a column that disagrees is
+  written as values instead, so an engine change cannot put a wrong formula
+  in front of a CM. The tests assert the standard plans get formulas.
+
+**Fixed on the way:**
+1. The Summary double-counted goal money in "Wealth at plan end" and "Peak
+   wealth": it summed every `... Value` column, including the per-goal
+   breakdown of the debt and hybrid pools (the 2026-08-25 fix reached the
+   chart, snapshot and CSV but not this sheet). Sample A: peak Rs 23.08 Cr
+   (Aug 2068) -> Rs 17.44 Cr (Jan 2066); plan end Rs 7.75 Cr -> Rs 7.52 Cr.
+   Both now read one Total Wealth column (aggregates only).
+2. The Action Plan sorted 'Mon YYYY' text, i.e. alphabetically ("Apr 2027"
+   before "Aug 2026"); it is now chronological.
+3. Net = Gross - Tax is a formula on goal movement rows; it differs from the
+   chain table's own net by at most Rs 0.05 (the chain rounds each amount).
+
+**Not changed:** engine numbers (no stamp bump: retirement dates, monthly
+values and snapshots are identical), the CSV and JSON downloads (a CSV
+cannot hold formulas).
+
+**Known, not fixed (needs a call):** the Action Plan lists every pool
+movement twice in v2 - once per goal and again as an aggregate
+"Replenishing (pool)" row (e.g. a Rs 36,983 pool top-up that is the sum of
+the two goal rows above it). The pool "Switch" rows' net is not gross - tax
+and stays a value.
+
+**Verified:** `code/tools/verify_workbook_in_excel.py` recalculates a
+workbook in real Excel and compares every formula with its cached result:
+nine plans (earliest, chosen date feasible and not, infeasible, no goals, no
+streams, step-up anchors before/after start, quarterly and half-yearly
+step-ups, fixed-date and lifetime goals, duplicate and apostrophe names):
+286,928 formulas, 0 mismatches, 0 errors. `test_advisor_workbook.py` (13).
+
+---
+
 ## 2026-09-04 - Goal parking page: the grid's dated movements per CRM goal
 
 **What:** a second Streamlit page (`pages/Goal_parking.py`) backed by a pure
